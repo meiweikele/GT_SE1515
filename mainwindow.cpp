@@ -3,6 +3,27 @@
 #include    <QtNetwork>
 
 
+void MainWindow::updateClientCount()
+{
+    // 从后往前遍历，安全删除
+    for (int i = tcpClientList.size() - 1; i >= 0; --i) {
+        QTcpSocket *socket = tcpClientList.at(i);
+        if (socket == nullptr || socket->state() == QAbstractSocket::UnconnectedState) {
+            // 同步从下拉框中移除（通过指针匹配）
+            for (int j = 0; j < ui->comboClients->count(); ++j) {
+                if (ui->comboClients->itemData(j).value<QTcpSocket*>() == socket) {
+                    ui->comboClients->removeItem(j);
+                    break;
+                }
+            }
+            tcpClientList.removeAt(i);
+        }
+    }
+
+    int count = tcpClientList.size();
+    labClientNum->setText(QString("当前在线客户端: %1").arg(count));
+}
+
 QString MainWindow::getLocalIP()
 {//获取本机IPv4地址
     QString hostName=QHostInfo::localHostName();//本地主机名
@@ -26,8 +47,7 @@ QString MainWindow::getLocalIP()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {//关闭窗口时停止监听
-    if (tcpServer->isListening())
-        tcpServer->close();;//停止网络监听
+    on_actStop_triggered(); // 复用停止逻辑，防止资源泄漏
     event->accept();
 }
 
@@ -45,10 +65,15 @@ MainWindow::MainWindow(QWidget *parent) :
     LabSocketState->setMinimumWidth(200);
     ui->statusBar->addWidget(LabSocketState);
 
+    labClientNum = new QLabel("客户端个数:");
+    labClientNum->setMinimumWidth(200);
+    ui->statusBar->addWidget(labClientNum);
+
     QString localIP=getLocalIP();//本机IP
     this->setWindowTitle(this->windowTitle()+"----本机IP："+localIP);
     ui->comboIP->addItem(localIP);
-
+    // ★ 初始化为 0
+    updateClientCount();
     tcpServer=new QTcpServer(this);
     connect(tcpServer,SIGNAL(newConnection()),this,SLOT(onNewConnection()));
 }
@@ -60,24 +85,22 @@ MainWindow::~MainWindow()
 
 void MainWindow::onNewConnection()
 {
-//    ui->plainTextEdit->appendPlainText("有新连接");
-    tcpSocket = tcpServer->nextPendingConnection(); //创建socket
-    //原因：connected() 信号是 QTcpSocket 在主动发起连接（如客户端调用 connectToHost()）成功后发出的。
-    //但在服务端：当代码走到 onNewConnection() 时，说明 QTcpServer 已经接受了一个新连接，此时套接字已经处于连接成功状态了。
-    //结果：服务端这个 tcpSocket 不会再去“连接”一次，因此它的 connected() 信号永远不会再发出。如果你只写了 connect，onClientConnected() 就永远不会执行，界面上的按钮状态、文本显示就不会更新。所以必须手动调一下，立刻更新 UI。
-    connect(tcpSocket, SIGNAL(connected()),
-            this, SLOT(onClientConnected()));
-    onClientConnected();
+    QTcpSocket *newSocket = tcpServer->nextPendingConnection(); // 创建新 socket
+    tcpClientList.append(newSocket); // ★ 加入列表管理
 
-    connect(tcpSocket, SIGNAL(disconnected()),
-            this, SLOT(onClientDisconnected()));
+    // 生成一个唯一标识，比如 "IP:Port"
+    QString clientInfo = newSocket->peerAddress().toString() + ":" + QString::number(newSocket->peerPort());
 
-    connect(tcpSocket,SIGNAL(stateChanged(QAbstractSocket::SocketState)),
-            this,SLOT(onSocketStateChange(QAbstractSocket::SocketState)));
-    onSocketStateChange(tcpSocket->state());
-
-    connect(tcpSocket,SIGNAL(readyRead()),
-            this,SLOT(onSocketReadyRead()));
+    // ★ 重点：把这个标识加到下拉框里
+    // 利用 QVariant 把 socket 的指针存进下拉框的 userData 里，方便后续直接取出来
+    ui->comboClients->addItem(clientInfo, QVariant::fromValue(newSocket));
+    // 绑定信号与槽
+    // ★ 注意：因为是多客户端，不要再连 connected() 了，直接处理 disconnected 和 readyRead
+    connect(newSocket, SIGNAL(disconnected()), this, SLOT(onClientDisconnected()));
+    connect(newSocket, SIGNAL(stateChanged(QAbstractSocket::SocketState)),
+            this, SLOT(onSocketStateChange(QAbstractSocket::SocketState)));
+    connect(newSocket, SIGNAL(readyRead()), this, SLOT(onSocketReadyRead()));
+    updateClientCount();
 }
 
 void MainWindow::onSocketStateChange(QAbstractSocket::SocketState socketState)
@@ -111,28 +134,44 @@ void MainWindow::onSocketStateChange(QAbstractSocket::SocketState socketState)
     }
 }
 
-void MainWindow::onClientConnected()
-{//客户端接入时
-    ui->plainTextEdit->appendPlainText("**client socket connected");
-    ui->plainTextEdit->appendPlainText("**peer address:"+
-                                   tcpSocket->peerAddress().toString());
-    ui->plainTextEdit->appendPlainText("**peer port:"+
-                                   QString::number(tcpSocket->peerPort()));
-}
 
 void MainWindow::onClientDisconnected()
-{//客户端断开连接时
-    ui->plainTextEdit->appendPlainText("**client socket disconnected");
-    tcpSocket->deleteLater(); //等到当前这个槽函数执行完毕，程序退回到主事件循环，处于安全状态时，Qt 才会真正把这个对象从内存中释放掉
-    //    deleteLater();//QObject::deleteLater();
+{
+    // ★ 核心技巧：sender() 可以获取触发当前槽函数的那个对象
+    QTcpSocket *clientSocket = qobject_cast<QTcpSocket*>(sender());
+    if (!clientSocket) return;
+
+    // 从列表移除
+    tcpClientList.removeOne(clientSocket);
+
+    // ★ 重点：从下拉框中移除
+    // 遍历下拉框，找到存储了该 socket 指针的那一项并删掉
+    for (int i = 0; i < ui->comboClients->count(); ++i) {
+        QVariant data = ui->comboClients->itemData(i);
+        if (data.value<QTcpSocket*>() == clientSocket) {
+            ui->comboClients->removeItem(i);
+            break;
+        }
+    }
+
+    ui->plainTextEdit->appendPlainText("**客户端断开");
+    clientSocket->deleteLater();
+    updateClientCount();
 }
 
 void MainWindow::onSocketReadyRead()
-{//读取缓冲区行文本
-//    QStringList   lines;
-    while(tcpSocket->canReadLine())
-        ui->plainTextEdit->appendPlainText("[in] "+tcpSocket->readLine());
-//        lines.append(clientConnection->readLine());
+{
+    // ★ 获取是哪个 socket 发来的数据
+    QTcpSocket *clientSocket = qobject_cast<QTcpSocket*>(sender());
+    if (!clientSocket) return;
+
+    // 读取数据
+    while(clientSocket->canReadLine()) {
+        QString msg = QString::fromUtf8(clientSocket->readLine());
+        // 最好在显示的时候带上是谁发来的
+        QString clientInfo = clientSocket->peerAddress().toString() + ":" + QString::number(clientSocket->peerPort());
+        ui->plainTextEdit->appendPlainText("[in from " + clientInfo + "] " + msg);
+    }
 }
 
 void MainWindow::on_actStart_triggered()
@@ -156,9 +195,21 @@ void MainWindow::on_actStart_triggered()
 
 void MainWindow::on_actStop_triggered()
 {//停止监听
-    if (tcpServer->isListening()) //tcpServer正在监听
+    if (tcpServer->isListening())
     {
-        tcpServer->close();//停止监听
+        // 踢掉所有客户端
+        for (QTcpSocket *client : tcpClientList) {
+            // 先断开信号连接，防止触发 onClientDisconnected 导致重复删除
+            disconnect(client, nullptr, this, nullptr);
+            client->disconnectFromHost();
+            client->deleteLater();
+        }
+        tcpClientList.clear();
+
+        // ★ 更新 Label 显示
+        updateClientCount();
+
+        tcpServer->close();
         ui->actStart->setEnabled(true);
         ui->actStop->setEnabled(false);
         LabListen->setText("监听状态：已停止监听");
@@ -170,21 +221,35 @@ void MainWindow::on_actClear_triggered()
     ui->plainTextEdit->clear();
 }
 
+//单播策略的核心就是：UI 控件的选中状态 同步 后台容器的对象状态。用户选什么，你就发什么；用户选中的东西掉了，你就得让 UI 把那一项删掉。
 void MainWindow::on_btnSend_clicked()
-{   //发送一行字符串，以换行符结束
-    // ★ 增加安全检查
-    if (tcpSocket == nullptr || tcpSocket->state() != QAbstractSocket::ConnectedState) {
-        ui->plainTextEdit->appendPlainText("客户端未连接，无法发送！");
+{
+    QString msg = ui->editMsg->text();
+    if (msg.isEmpty()) return;
+
+    // ★ 重点：获取当前下拉框选中的客户端
+    int currentIndex = ui->comboClients->currentIndex();
+    if (currentIndex < 0) {
+        ui->plainTextEdit->appendPlainText("**请先选择要发送的客户端！");
         return;
     }
-    QString  msg=ui->editMsg->text();
-    ui->plainTextEdit->appendPlainText("[out] "+msg);
-    ui->editMsg->clear();
-    ui->editMsg->setFocus();
 
-    QByteArray  str=msg.toUtf8();
-    str.append('\n');//添加一个换行符
-    tcpSocket->write(str);
+    // 从下拉框的 userData 中取出我们刚才存进去的 socket 指针
+    QVariant data = ui->comboClients->itemData(currentIndex);
+    QTcpSocket *targetSocket = data.value<QTcpSocket*>();
+
+    // 安全检查：确保这个 socket 真的还活着且连着的
+    if (targetSocket && targetSocket->state() == QAbstractSocket::ConnectedState) {
+        QByteArray str = msg.toUtf8();
+        str.append('\n');
+        targetSocket->write(str); // 只给这一个发
+
+        ui->plainTextEdit->appendPlainText("[out to " + ui->comboClients->currentText() + "] " + msg);
+        ui->editMsg->clear();
+        ui->editMsg->setFocus();
+    } else {
+        ui->plainTextEdit->appendPlainText("**该客户端已离线，发送失败！");
+    }
 }
 
 void MainWindow::on_actHostInfo_triggered()

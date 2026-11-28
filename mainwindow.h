@@ -20,7 +20,12 @@ private:
 
     QTcpServer *tcpServer; //TCP服务器
 
-    QTcpSocket *tcpSocket;//TCP通讯的Socket
+    QLabel *labClientNum; //客户端个数
+
+    void updateClientCount(); // 声明更新客户端数量的函数
+
+    // ★ 核心修改：用一个 QList 来保存所有连入的客户端
+    QList<QTcpSocket*> tcpClientList;  //“设备管理表”
 
     QString getLocalIP();//获取本机IP地址
 
@@ -36,7 +41,6 @@ private slots:
     void    onNewConnection();//QTcpServer的newConnection()信号
 
     void    onSocketStateChange(QAbstractSocket::SocketState socketState);
-    void    onClientConnected(); //Client Socket connected
     void    onClientDisconnected();//Client Socket disconnected
     void    onSocketReadyRead();//读取socket传入的数据
 //UI生成的
